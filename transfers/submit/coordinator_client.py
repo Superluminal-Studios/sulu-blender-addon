@@ -23,7 +23,7 @@ ERROR_CODES = frozenset({
     "NOT_FOUND", "REVISION_CONFLICT", "IDEMPOTENCY_CONFLICT", "CONFIRMATION_REQUIRED",
     "CONFIRMATION_EXPIRED", "QUOTE_EXPIRED", "BALANCE_INSUFFICIENT", "SOURCE_INPUT_UNAVAILABLE",
     "OUTPUT_SETTLING", "GENERATION_CHANGED", "RATE_LIMITED", "DEPENDENCY_UNAVAILABLE",
-    "RECONCILIATION_REQUIRED",
+    "RECONCILIATION_REQUIRED", "MACHINE_FINGERPRINT_REQUIRED",
 })
 
 
@@ -75,9 +75,9 @@ class RenderCoordinatorClient:
             os.fsync(stream.fileno())
         temporary.replace(self.journal_path)
 
-    def _json(self, path, body):
+    def _json(self, path, body, headers):
         try:
-            response = self.session.post(self.base + path, headers=self.headers, json=body,
+            response = self.session.post(self.base + path, headers=headers, json=body,
                                          timeout=(15, 45), allow_redirects=False, stream=True)
             with response:
                 pieces, size = [], 0
@@ -91,7 +91,7 @@ class RenderCoordinatorClient:
                 except (ValueError, UnicodeError):
                     raise CoordinatorError("DEPENDENCY_UNAVAILABLE") from None
                 if response.status_code not in (200, 202) or not isinstance(data, dict):
-                    error = data.get("error", {}) if isinstance(data, dict) else {}
+                    error = data.get("error", data) if isinstance(data, dict) else {}
                     raise CoordinatorError(error.get("code", "DEPENDENCY_UNAVAILABLE") if isinstance(error, dict) else "DEPENDENCY_UNAVAILABLE")
                 return data
         except requests.RequestException:
@@ -101,7 +101,11 @@ class RenderCoordinatorClient:
     def tool(self, name, body):
         if not re.fullmatch(r"render_[a-z_]+", name):
             raise ValueError("Invalid render operation")
-        return self._json("/api/render/v1/tools/" + name, body)
+        headers = self.headers
+        if name in ("render_job_submit", "render_job_duplicate"):
+            from ...utils.machine_identity import render_machine_headers
+            headers = {**headers, **render_machine_headers()}
+        return self._json("/api/render/v1/tools/" + name, body, headers)
 
     def mutate(self, name, body, *, stage=None):
         stage = stage or name
@@ -141,7 +145,7 @@ class RenderCoordinatorClient:
         raise CoordinatorError("RECONCILIATION_REQUIRED", entry["operation_id"])
 
     def register_schema(self, registration):
-        return self._json("/api/blender_schemas", registration)
+        return self._json("/api/blender_schemas", registration, self.headers)
 
     def completed(self, stage):
         entry = self.journal.get(stage, {})

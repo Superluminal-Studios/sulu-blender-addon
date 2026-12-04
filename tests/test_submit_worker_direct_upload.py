@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import pytest
+
 
 def _load_worker():
     path = Path(__file__).parents[1] / "transfers" / "submit" / "submit_worker.py"
@@ -18,6 +20,37 @@ def _load_worker():
 
 
 worker = _load_worker()
+
+
+@pytest.mark.parametrize("can_read_machine", [False, True])
+def test_submission_stops_before_upload_when_machine_cannot_be_recorded(can_read_machine):
+    session = mock.Mock()
+    session.post.return_value.status_code = 403
+    logger = mock.Mock()
+    logger.fatal.side_effect = SystemExit(1)
+    machine = mock.Mock(return_value={"X-Sulu-Machine": "a" * 64})
+    if not can_read_machine:
+        machine.side_effect = ValueError("Machine ID unavailable")
+    mods = {
+        "render_machine_headers": machine, "requests_retry_session": lambda: session,
+        "create_logger": lambda *args, **kwargs: logger, "validate_handoff_environment": mock.Mock(),
+        "clear_console": mock.Mock(), "ensure_rclone": mock.Mock(),
+        "is_blend_saved": mock.Mock(), "DiagnosticReport": mock.Mock(),
+    }
+    data = {"project": {}, "user_token": "fixture", "pocketbase_url": "https://api.example"}
+    with (
+        mock.patch.object(worker, "_load_handoff_from_argv", return_value=data),
+        mock.patch.object(worker, "_bootstrap_addon_modules", return_value=mods),
+        mock.patch.object(worker, "_preflight"),
+        pytest.raises(SystemExit),
+    ):
+        worker.main()
+    if can_read_machine:
+        session.post.assert_called_once_with("https://api.example/api/collections/users/auth-refresh",
+            headers={"Authorization": "fixture", "X-Sulu-Machine": "a" * 64}, allow_redirects=False, timeout=30)
+    else:
+        session.post.assert_not_called()
+    mods["ensure_rclone"].assert_not_called()
 
 
 def _rclone_result(byte_count: int = 1) -> dict[str, object]:
@@ -121,6 +154,7 @@ def test_registration_posts_metadata_to_existing_farm_endpoint(tmp_path):
     blend = tmp_path / "scene.blend"
     blend.write_bytes(b"blend")
     response = mock.MagicMock()
+    response.status_code = 200
     response.raise_for_status.return_value = None
     session = mock.MagicMock()
     session.post.return_value = response
@@ -144,6 +178,7 @@ def test_registration_posts_metadata_to_existing_farm_endpoint(tmp_path):
         session=session,
         report=mock.MagicMock(),
         headers={"Authorization": "redacted"},
+        machine_headers={"X-Sulu-Machine": "a" * 64},
         blend_path=str(blend),
         use_project=False,
         org_id="org-1",
@@ -171,6 +206,8 @@ def test_registration_posts_metadata_to_existing_farm_endpoint(tmp_path):
 
     session.post.assert_called_once()
     call = session.post.call_args
+    assert call.kwargs["headers"]["X-Sulu-Machine"] == "a" * 64
+    assert call.kwargs["allow_redirects"] is False
     assert call.args[0] == "https://api.lab.invalid/api/farm/org-1/jobs"
     payload = json.loads(call.kwargs["data"])
     assert "farm_url" not in payload["job_data"]

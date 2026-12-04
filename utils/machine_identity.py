@@ -1,4 +1,4 @@
-"""Sulu-scoped device identifier sent only during account authentication."""
+"""Sulu-scoped device identifier for account authentication and render submission."""
 
 import hashlib
 import plistlib
@@ -48,3 +48,10 @@ def machine_auth_headers():
         # Minimal containers and sandboxed Blender builds may lack an OS ID.
         return {}
     return {"X-Sulu-Machine": fingerprint} if fingerprint else {}
+
+
+def render_machine_headers():
+    headers = machine_auth_headers()
+    if not headers:
+        raise ValueError("Sulu could not read this computer's machine ID. A machine fingerprint is required to submit a render.")
+    return headers

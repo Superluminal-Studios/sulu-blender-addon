@@ -609,6 +609,7 @@ def _bootstrap_addon_modules(data: Dict[str, object]):
     sys.modules[pkg_name] = pkg
 
     worker_utils = importlib.import_module(f"{pkg_name}.utils.worker_utils")
+    machine_identity = importlib.import_module(f"{pkg_name}.utils.machine_identity")
     worker_utils.apply_debug_handoff(data)
 
     # Set logger for this script
@@ -665,6 +666,7 @@ def _bootstrap_addon_modules(data: Dict[str, object]):
 
     return {
         "pkg_name": pkg_name,
+        "render_machine_headers": machine_identity.render_machine_headers,
         "clear_console": clear_console,
         "shorten_path": shorten_path,
         "is_blend_saved": is_blend_saved,
@@ -699,6 +701,7 @@ class _SubmitContext:
     preflight_issues: List[str] = field(default_factory=list)
     preflight_user_override: Optional[bool] = None
     headers: Dict[str, str] = field(default_factory=dict)
+    machine_headers: Dict[str, str] = field(default_factory=dict)
     rclone_bin: Any = None
     blend_path: str = ""
     use_project: bool = False
@@ -871,6 +874,25 @@ def _ensure_farm_ready(ctx: _SubmitContext) -> None:
     DiagnosticReport = mods["DiagnosticReport"]
 
     headers = {"Authorization": data["user_token"]}
+
+    if not (data.get("test_mode") or data.get("no_submit")):
+        try:
+            ctx.machine_headers = mods["render_machine_headers"]()
+        except ValueError as exc:
+            logger.fatal(str(exc))
+        refresh = session.post(
+            f"{data['pocketbase_url']}/api/collections/users/auth-refresh",
+            headers={**headers, **ctx.machine_headers},
+            allow_redirects=False,
+            timeout=30,
+        )
+        if refresh.status_code != 200:
+            logger.fatal(f"Sulu could not authorize this computer for rendering (HTTP {refresh.status_code}).")
+        refreshed_token = refresh.json()["token"]
+        if not isinstance(refreshed_token, str) or not refreshed_token:
+            logger.fatal("Sulu did not return a render session for this computer.")
+        data["user_token"] = refreshed_token
+        headers = {"Authorization": refreshed_token}
 
     # Ensure rclone is present (shows Rich download progress)
     rclone_setup_started_at = time.perf_counter()
@@ -2329,11 +2351,14 @@ def _register_job(ctx: _SubmitContext) -> None:
     try:
         post_resp = session.post(
             f"{data['pocketbase_url']}/api/farm/{org_id}/jobs",
-            headers={**headers, "Content-Type": "application/json"},
+            headers={**headers, **ctx.machine_headers, "Content-Type": "application/json"},
+            allow_redirects=False,
             data=request_body,
             timeout=30,
         )
         post_resp.raise_for_status()
+        if not 200 <= post_resp.status_code < 300:
+            raise requests.HTTPError("Unexpected render submission response", response=post_resp)
     except requests.RequestException as exc:
         registration_finished_at = time.perf_counter()
         _record_phase_timing(
