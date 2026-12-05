@@ -1,7 +1,6 @@
 # sulu-blender-addon
 
 Blender add-on that submits render jobs to Sulu and downloads results; vendors Blender Asset Tracer for packing.
-Standalone rules: current branch only; stage exact paths, never `git add -A`; never print secrets; no deploys unless asked.
 
 ## Commands
 
@@ -26,12 +25,3 @@ pass of the changed path: no UI freeze, no secret in the logs.
   Never proxy render input bytes unless the user authorizes that exact architecture.
 - ZIP stays portable and self-contained; PROJECT stays project-root based. A change to
   off-drive dependency behaviour updates the UI warnings too.
-
-## Changing code
-
-- Fix the cause where it lives: replace wrong code, don't wrap it, and delete what it replaces.
-  No fallbacks, defaults or handlers that hide failures or cover impossible states.
-- Never edit or special-case a test to make it pass; if a test looks wrong, say so.
-- A bug fix gets a new test only when it touches money, data loss, authorization, the
-  render/upload/download path or a production incident; test at the caller's boundary, never
-  helpers. Delete obsolete tests with the change.
