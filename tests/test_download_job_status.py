@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import sys
 import tempfile
@@ -55,6 +56,12 @@ def _source(number):
         "size": 5,
         "last_modified": 1_700_000_000_123,
     }
+
+
+def _movie_source(prefix, number, width=4):
+    stem = f"{prefix}{'-' if number < 0 else ''}{abs(number):0{width}d}"
+    return {**_source(number), "key": f"job-1/output/composite/{stem}.png",
+            "frame": stem, "frame_number": number}
 
 
 class _BackendSession:
@@ -155,6 +162,143 @@ class DownloadBackendBoundaryTest(unittest.TestCase):
             else:
                 self.assertNotIn("Authorization", kwargs["headers"])
             self.assertIs(kwargs["allow_redirects"], False)
+
+    def _movie_manifest(self, sources, start, end, step=1, *, cancel=False, earlier=()):
+        """Follow submit's automatic download up to the headless Blender invocation."""
+        self.backend = _BackendSession(
+            statuses=[("finished", len(sources), len(sources))],
+            manifests=[[*sources, *earlier]] + [sources] * 14,
+        )
+        clock = _FakeClock()
+        logger = MagicMock()
+        modules = dict(
+            validate_handoff_environment=lambda _: None, open_folder=None, fetch_job_storage=None,
+            requests_retry_session=lambda: self.backend, DownloadLogger=lambda: logger,
+            TerminalKeyReader=lambda: MagicMock(start=lambda: False),
+            run_preflight_checks=lambda **_: (True, []), job_page_url=lambda *_: "",
+        )
+        movies = []
+        process = MagicMock(returncode=0)
+        process.poll.side_effect = [None, None, 0] if cancel else [0, 0]
+
+        def wait(seconds):
+            if cancel and movies:
+                raise self.worker._DownloadCancelled()
+            clock.sleep(seconds)
+
+        def encode(argv, **kwargs):
+            manifest = json.loads(Path(argv[-1]).read_text())
+            movies.append([Path(path).stem for path in manifest["files"]])
+            Path(manifest["output_path"]).write_bytes(b"movie")
+            return process
+
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(self.worker, "_bootstrap_addon_modules", return_value=modules), \
+             patch.object(self.worker.time, "monotonic", side_effect=clock.monotonic), \
+             patch.object(self.worker, "_wait_for_download_actions", side_effect=wait), \
+             patch.object(self.worker.subprocess, "Popen", side_effect=encode):
+            folder = Path(directory) / "Lighting"
+            (folder / "composite").mkdir(parents=True)
+            stale = folder / "composite" / "shot_0003.png"
+            stale.write_bytes(b"unrelated")
+            active = folder / ".sulu-download-0004.png"
+            active.write_bytes(b"busy")
+            handoff = {
+                **self.worker.data, "job_id": "job-1", "job_name": "Lighting",
+                "download_path": directory, "download_type": "auto",
+                "start_frame": start, "end_frame": end, "frame_stepping_size": step,
+                "download_after_submit": True, "create_mp4_after_download": True,
+                "addon_dir": str(REPO_ROOT), "blender_binary": sys.executable,
+            }
+            self.worker.run_download(handoff, clear_console=False, integrated=True)
+            logger.fatal.assert_not_called()
+            self.assertEqual(logger.cancelled.called, cancel)
+            self.assertEqual(process.terminate.called, cancel)
+            self.assertFalse(list(folder.glob("*.creating.mp4")))
+            self.assertEqual(stale.read_bytes(), b"unrelated")
+            self.assertEqual((folder / "Lighting.mp4").exists(), bool(movies) and not cancel)
+            self.assertEqual(active.read_bytes(), b"busy")
+            for source in sources:
+                self.assertEqual((folder / "composite" / (source["frame"] + ".png")).read_bytes(), b"frame")
+        return movies
+
+    def test_movie_manifest_orders_signed_frames_across_zero(self):
+        sources = [_movie_source("shot_", n) for n in (1, -1, 0, -2)]
+        self.assertEqual(self._movie_manifest(sources, -2, 1),
+                         [["shot_-0002", "shot_-0001", "shot_0000", "shot_0001"]])
+
+    def test_movie_manifest_negative_only_sparse_and_stepped(self):
+        sources = [_movie_source("", n) for n in (-1, -7, -3)]
+        self.assertEqual(self._movie_manifest(sources, -7, -1, 2),
+                         [["-0007", "-0003", "-0001"]])
+
+    def test_movie_manifest_preserves_hyphen_separator(self):
+        sources = [_movie_source("shot-", n) for n in (4, 2, 0)]
+        self.assertEqual(self._movie_manifest(sources, -4, 4, 2),
+                         [["shot-0000", "shot-0002", "shot-0004"]])
+
+    def test_movie_manifest_handles_both_separator_and_minus(self):
+        sources = [_movie_source("shot-", n) for n in (2, -2, 0)]
+        self.assertEqual(self._movie_manifest(sources, -2, 2, 2),
+                         [["shot--0002", "shot-0000", "shot-0002"]])
+
+    def test_movie_manifest_ordinary_job_keeps_separator_and_order(self):
+        sources = [_movie_source("shot-", n) for n in (4, 1, 2)]
+        for source in sources:
+            del source["frame_number"]
+        self.assertEqual(self._movie_manifest(sources, 1, 4),
+                         [["shot-0001", "shot-0002", "shot-0004"]])
+
+    def test_movie_uses_the_last_listing_when_an_earlier_frame_disappears(self):
+        current = [_movie_source("shot_", n) for n in (1, -1)]
+        self.assertEqual(self._movie_manifest(current, -1, 1, earlier=[_movie_source("shot_", 0)]),
+                         [["shot_-0001", "shot_0001"]])
+
+    def test_movie_does_not_guess_between_duplicate_frame_paths(self):
+        sources = [_movie_source("shot_", -1, width=3), _movie_source("shot_", -1),
+                   _movie_source("shot_", 0), _movie_source("shot_", 1)]
+        self.assertEqual(self._movie_manifest(sources, -1, 1), [])
+
+    def test_movie_ignores_old_images_in_an_ordinary_job_folder(self):
+        sources = [_movie_source("shot_", n) for n in (2, 1)]
+        self.assertEqual(self._movie_manifest(sources, 1, 2), [["shot_0001", "shot_0002"]])
+
+    def test_video_export_uses_each_selected_directory_in_playback_order(self):
+        # An image strip stores one directory. Later names are relative to it.
+        exporter = REPO_ROOT / "utils" / "blender_video_export.py"
+        spec = importlib.util.spec_from_file_location("_test_video_export", exporter)
+        module = importlib.util.module_from_spec(spec)
+        bpy = MagicMock()
+        bpy.ops.render.render.return_value = {"FINISHED"}
+        scene = bpy.context.scene
+        with patch.dict(sys.modules, bpy=bpy):
+            spec.loader.exec_module(module)
+
+        ordered = ["take_a/001.png", "take_a/002.png", "take_b/003.png",
+                   "take_b/004.png", "take_a/005.png"]
+        starts, inputs = [], []
+
+        def image(*, filepath, frame_start, **_):
+            starts.append(frame_start)
+            inputs.append(Path(filepath))
+            strip = MagicMock()
+            strip.elements.append.side_effect = lambda name: inputs.append(Path(filepath).parent / name)
+            return strip
+
+        scene.sequence_editor_create.return_value.strips.new_image.side_effect = image
+        with tempfile.TemporaryDirectory() as directory:
+            files = [Path(directory).resolve() / name for name in ordered]
+            for path in [*files, files[0].parent / "003.png"]:
+                path.parent.mkdir(exist_ok=True)
+                path.touch()
+            module.export({"files": files, "output_path": str(Path(directory) / "out.mp4")})
+            self.assertEqual(inputs, files)
+            self.assertEqual(starts, [1, 3, 5])
+            self.assertEqual(scene.frame_end, 5)
+
+    def test_movie_cancel_keeps_downloaded_frames(self):
+        sources = [_movie_source("shot_", n) for n in (-1, -2)]
+        self.assertEqual(len(self._movie_manifest(sources, -2, -1, cancel=True)), 1)
 
     def test_single_download_uses_backend_manifest_and_scoped_source_urls(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -38,16 +38,21 @@ def export(manifest: dict[str, object]) -> None:
     scene = bpy.context.scene
     editor = scene.sequence_editor_create()
     strips = _sequence_collection(editor)
-    strip = strips.new_image(
-        name="Superluminal downloaded frames",
-        filepath=str(files[0]),
-        channel=1,
-        frame_start=1,
-    )
-    for frame_path in files[1:]:
-        strip.elements.append(frame_path.name)
+    # Blender stores one directory per strip. A different render attempt
+    # can live elsewhere even when the image names form one sequence.
+    for index, frame_path in enumerate(files):
+        if index and frame_path.parent == files[index - 1].parent:
+            strip.elements.append(frame_path.name)
+            continue
+        strip = strips.new_image(
+            name="Superluminal downloaded frames",
+            filepath=str(frame_path),
+            channel=1,
+            frame_start=index + 1,
+        )
+        if not index:
+            first = strip.elements[0]
 
-    first = strip.elements[0]
     width = int(getattr(first, "orig_width", 0) or 0)
     height = int(getattr(first, "orig_height", 0) or 0)
     if width <= 0 or height <= 0:

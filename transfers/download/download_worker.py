@@ -282,6 +282,7 @@ class _OutputCopyState:
         self.listing_passes = 0
         self.reported_empty = False
         self.deferred_files: Set[str] = set()
+        self.movie_frames: Optional[Dict[str, object]] = None
 
 
 def _job_api_url() -> str:
@@ -578,6 +579,10 @@ def _run_output_copy(
     _warn_skipped_outputs(skipped)
     files = list(sources)
     if state is not None:
+        # A resumed job can share its folder with older renders. Only the
+        # final manifest can say which files belong in this movie.
+        if state.movie_frames is not None:
+            state.movie_frames.clear()
         state.listing_passes += 1
         state.last_visible_count = len(files)
         state.visible_frame_numbers = _output_frame_numbers(files)
@@ -608,6 +613,8 @@ def _run_output_copy(
             logger.warning(f"Skipping '{relative}': case-insensitive name collision with '{previous}'; refusing to overwrite.")
             continue
         existing_names[relative.casefold()] = relative
+        if state is not None and state.movie_frames is not None:
+            state.movie_frames[relative] = sources[relative].get("frame_number")
         if target.is_file():
             local = target.stat()
             source = sources[relative]
@@ -829,6 +836,8 @@ _VIDEO_FRAME_SUFFIX = re.compile(r"^(.*?)(\d+)$")
 def _run_selected_downloader(
     dest_dir: str,
     mode: str,
+    *,
+    movie_frames: Optional[Dict[str, object]] = None,
 ) -> str:
     """Dispatch without bypassing terminal object-visibility reconciliation."""
     if mode == "single":
@@ -838,26 +847,36 @@ def _run_selected_downloader(
         # Always enter the settling loop in auto mode, including when the
         # first status snapshot is already terminal. Queue completion can
         # precede visibility of the final R2 objects.
-        return auto_downloader(dest_dir, poll_seconds=_AUTO_POLL_SECONDS)
+        return auto_downloader(dest_dir, poll_seconds=_AUTO_POLL_SECONDS, movie_frames=movie_frames)
 
 
-def _select_video_sequence(dest_dir: str) -> List[Path]:
-    """Return the strongest frame-numbered image sequence in the job folder."""
+def _select_video_sequence(dest_dir: str, movie_frames: Dict[str, object]) -> List[Path]:
+    """Select an unambiguous sequence from the completed download."""
     groups: Dict[Tuple[str, str, str], Dict[int, Path]] = {}
     root = Path(dest_dir)
-    if not root.is_dir():
-        return []
-
-    for path in root.rglob("*"):
+    ambiguous = set()
+    for name, number in movie_frames.items():
+        path = root / name
         if not path.is_file() or path.suffix.lower() not in _VIDEO_IMAGE_EXTENSIONS:
             continue
         match = _VIDEO_FRAME_SUFFIX.match(path.stem)
         if not match:
             continue
         prefix, frame_text = match.groups()
+        frame = int(frame_text)
+        # A dash in shot-0001 separates a positive frame. Only remove a
+        # minus confirmed by the backend, as in -0001, shot_-0001 or shot--0001.
+        if (type(number) is int and number < 0 and number == -frame
+                and prefix.endswith("-") and (prefix == "-" or prefix[-2] in "._ -")):
+            prefix, frame = prefix[:-1], number
         key = (str(path.parent), prefix, path.suffix.lower())
-        groups.setdefault(key, {})[int(frame_text)] = path
+        group = groups.setdefault(key, {})
+        if frame in group:
+            ambiguous.add(key)
+        group[frame] = path
 
+    for key in ambiguous:
+        del groups[key]
     if not groups:
         return []
 
@@ -889,8 +908,7 @@ def _terminate_video_process(process: subprocess.Popen) -> None:
         process.wait(timeout=5)
 
 
-def _create_mp4(dest_dir: str, files: Optional[List[Path]] = None) -> Optional[str]:
-    files = _select_video_sequence(dest_dir) if files is None else files
+def _create_mp4(dest_dir: str, files: List[Path]) -> Optional[str]:
     if len(files) < 2:
         logger.warning(
             "MP4 skipped: no frame-numbered image sequence with at least "
@@ -1012,6 +1030,7 @@ def auto_downloader(
     dest_dir: str,
     poll_seconds: int = _AUTO_POLL_SECONDS,
     *,
+    movie_frames: Optional[Dict[str, object]] = None,
     batch_frames: int = _AUTO_BATCH_FRAMES,
     batch_seconds: float = _AUTO_BATCH_SECONDS,
     refresh_seconds: float = _AUTO_REFRESH_SECONDS,
@@ -1030,6 +1049,7 @@ def auto_downloader(
         logger.resume_info(len(existing_files))
 
     copy_state = _OutputCopyState(existing_files)
+    copy_state.movie_frames = movie_frames
     poll_interval = max(1.0, float(poll_seconds))
     batch_size = max(1, int(batch_frames))
     batch_wait = max(0.0, float(batch_seconds))
@@ -1340,13 +1360,19 @@ def run_download(
                 logger.info("Downloading outputs directly from job storage by layout and generation.")
                 outcome = downloader.run(automatic=download_type == "auto")
             else:
-                outcome = _run_selected_downloader(dest_dir, download_type)
+                movie_frames: Dict[str, object] = {}
+                outcome = _run_selected_downloader(
+                    dest_dir, download_type,
+                    movie_frames=movie_frames if data.get("create_mp4_after_download") else None,
+                )
 
             mp4_path = None
             if bool(data.get("create_mp4_after_download")):
                 if outcome == "finished":
                     try:
-                        mp4_path = _create_mp4(dest_dir, files=downloader.video_sequence(_VIDEO_IMAGE_EXTENSIONS)) if coordinated else _create_mp4(dest_dir)
+                        files = (downloader.video_sequence(_VIDEO_IMAGE_EXTENSIONS) if coordinated
+                                 else _select_video_sequence(dest_dir, movie_frames))
+                        mp4_path = _create_mp4(dest_dir, files=files)
                     except _DownloadCancelled:
                         raise
                     except Exception as exc:
