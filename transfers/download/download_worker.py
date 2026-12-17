@@ -18,6 +18,7 @@ import queue
 import threading
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from collections import deque
+from contextlib import ExitStack
 import os
 import re
 import subprocess
@@ -1322,39 +1323,41 @@ def run_download(
             have_report=bool(actions.report_path),
         )
 
-    # Run selected mode
-    downloader = None
     try:
-        if coordinated:
-            client_module = importlib.import_module(f"{mods['pkg_name']}.transfers.submit.coordinator_client")
-            artifact_module = importlib.import_module(f"{mods['pkg_name']}.transfers.download.artifact_client")
-            identity = str(data["project"]["organization_id"]) + ":" + job_id
-            client = client_module.RenderCoordinatorClient(data["pocketbase_url"], data["user_token"], session,
-                Path(data["addon_dir"]) / "reports" / ("download-" + job_id + ".json"), identity, lambda *_: False)
-            downloader = artifact_module.ArtifactDownloader(client, data["project"]["organization_id"], job_id, dest_dir,
-                storage_loader=_fetch_storage_credentials,
-                poll=_poll_download_actions, wait=_wait_for_download_actions)
-            logger.info("Downloading outputs directly from job storage by layout and generation.")
-            outcome = downloader.run(automatic=download_type == "auto")
-        else:
-            outcome = _run_selected_downloader(dest_dir, download_type)
-
-        mp4_path = None
-        if bool(data.get("create_mp4_after_download")):
-            if outcome == "finished":
-                try:
-                    mp4_path = _create_mp4(dest_dir, files=downloader.video_sequence(_VIDEO_IMAGE_EXTENSIONS)) if coordinated else _create_mp4(dest_dir)
-                except _DownloadCancelled:
-                    raise
-                except Exception as exc:
-                    logger.warning(
-                        "Frames downloaded, but MP4 creation failed. "
-                        f"You can retry the download later. Details: {exc}"
-                    )
+        # Keep the folder exclusive through MP4 creation. Close the receipts before
+        # any terminal prompt so Blender can open finished frames immediately.
+        with ExitStack() as transfers:
+            if coordinated:
+                client_module = importlib.import_module(f"{mods['pkg_name']}.transfers.submit.coordinator_client")
+                artifact_module = importlib.import_module(f"{mods['pkg_name']}.transfers.download.artifact_client")
+                identity = str(data["project"]["organization_id"]) + ":" + job_id
+                client = client_module.RenderCoordinatorClient(data["pocketbase_url"], data["user_token"], session,
+                    Path(data["addon_dir"]) / "reports" / ("download-" + job_id + ".json"), identity, lambda *_: False)
+                downloader = artifact_module.ArtifactDownloader(client, data["project"]["organization_id"], job_id, dest_dir,
+                    storage_loader=_fetch_storage_credentials,
+                    poll=_poll_download_actions, wait=_wait_for_download_actions)
+                transfers.callback(downloader.close)
+                logger.info("Downloading outputs directly from job storage by layout and generation.")
+                outcome = downloader.run(automatic=download_type == "auto")
             else:
-                logger.warning(
-                    "MP4 will be created only after the complete job downloads successfully."
-                )
+                outcome = _run_selected_downloader(dest_dir, download_type)
+
+            mp4_path = None
+            if bool(data.get("create_mp4_after_download")):
+                if outcome == "finished":
+                    try:
+                        mp4_path = _create_mp4(dest_dir, files=downloader.video_sequence(_VIDEO_IMAGE_EXTENSIONS)) if coordinated else _create_mp4(dest_dir)
+                    except _DownloadCancelled:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "Frames downloaded, but MP4 creation failed. "
+                            f"You can retry the download later. Details: {exc}"
+                        )
+                else:
+                    logger.warning(
+                        "MP4 will be created only after the complete job downloads successfully."
+                    )
 
         elapsed = time.perf_counter() - t_start
 
@@ -1390,8 +1393,6 @@ def run_download(
         actions.stop()
         logger.fatal(f"Download stopped: {exc}")
     finally:
-        if coordinated and downloader is not None:
-            downloader.close()
         actions.stop()
         _download_actions = None
 
