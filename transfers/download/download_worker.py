@@ -10,6 +10,7 @@ Modes:
 from __future__ import annotations
 
 # Standard library
+import http.cookiejar
 import importlib
 import errno
 import json
@@ -30,6 +31,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote, urlsplit
 import traceback
 import requests
+from requests.adapters import HTTPAdapter
 
 
 def _load_handoff_from_argv(argv: List[str]) -> Dict[str, object]:
@@ -428,7 +430,55 @@ _DOWNLOAD_WORKERS = 8
 _SOURCE_DOWNLOAD_ATTEMPTS = 3
 
 
-def _download_source(source: dict, address: str, target: Path, progress: queue.Queue, stop: threading.Event) -> None:
+def _new_storage_session() -> requests.Session:
+    """Create a plain storage session with zero retries, no netrc auth, and no cookies."""
+    # Plain sessions have zero adapter retries. urllib3 must never
+    # retry/log signed query strings; the caller requests fresh URLs.
+    objects = requests.Session()
+    objects.mount("https://", HTTPAdapter(max_retries=0))
+    # Suppress implicit netrc authentication at storage hosts.
+    objects.auth = lambda request: request
+    # Reused storage sessions must never store or replay Set-Cookie headers.
+    objects.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+    return objects
+
+
+class _StorageSessionPool:
+    """One plain storage Session per worker thread, closed when a batch ends."""
+
+    def __init__(self) -> None:
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self._sessions: List[requests.Session] = []
+
+    def get(self) -> requests.Session:
+        objects = getattr(self._local, "session", None)
+        if objects is None:
+            objects = _new_storage_session()
+            self._local.session = objects
+            with self._lock:
+                self._sessions.append(objects)
+        return objects
+
+    def close(self) -> None:
+        with self._lock:
+            sessions = list(self._sessions)
+            self._sessions.clear()
+        for objects in sessions:
+            try:
+                objects.close()
+            except Exception:
+                pass
+
+
+def _download_source(
+    source: dict,
+    address: str,
+    target: Path,
+    progress: queue.Queue,
+    stop: threading.Event,
+    storage_sessions: Optional[_StorageSessionPool] = None,
+) -> None:
     parsed = urlsplit(address)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or parsed.password is not None or parsed.fragment:
         raise RuntimeError("Invalid source download URL")
@@ -436,36 +486,37 @@ def _download_source(source: dict, address: str, target: Path, progress: queue.Q
         raise _DownloadCancelled()
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
+    owned_session: Optional[requests.Session] = None
     try:
         with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".sulu-download-", delete=False) as output:
             temporary = Path(output.name)
             last_touch = time.monotonic()
             received = 0
             progress.put((source["key"], 0))
-            # Plain sessions have zero adapter retries. urllib3 must never
-            # retry/log signed query strings; the caller requests fresh URLs.
-            with requests.Session() as objects:
-                # Also suppress implicit netrc authentication at storage hosts.
-                objects.auth = lambda request: request
-                with objects.get(address, headers={}, timeout=(15, 60), allow_redirects=False, stream=True) as response:
-                    if response.status_code == 404:
-                        raise _SourceChanged("Source disappeared from storage.")
-                    if response.status_code == 403 or 500 <= response.status_code < 600:
-                        raise _SourceDownloadFailed(f"Source download failed (HTTP {response.status_code}).")
-                    if response.status_code != 200:
-                        raise RuntimeError(f"Source download failed (HTTP {response.status_code}).")
-                    for chunk in response.iter_content(64 * 1024):
-                        if stop.is_set():
-                            raise _DownloadCancelled()
-                        received += len(chunk)
-                        if received > source["size"]:
-                            raise _SourceChanged("Source size changed during download.")
-                        output.write(chunk)
-                        now = time.monotonic()
-                        if now - last_touch >= 60:
-                            os.utime(temporary, None)
-                            last_touch = now
-                        progress.put((source["key"], received))
+            if storage_sessions is None:
+                owned_session = _new_storage_session()
+                objects = owned_session
+            else:
+                objects = storage_sessions.get()
+            with objects.get(address, headers={}, timeout=(15, 60), allow_redirects=False, stream=True) as response:
+                if response.status_code == 404:
+                    raise _SourceChanged("Source disappeared from storage.")
+                if response.status_code == 403 or 500 <= response.status_code < 600:
+                    raise _SourceDownloadFailed(f"Source download failed (HTTP {response.status_code}).")
+                if response.status_code != 200:
+                    raise RuntimeError(f"Source download failed (HTTP {response.status_code}).")
+                for chunk in response.iter_content(64 * 1024):
+                    if stop.is_set():
+                        raise _DownloadCancelled()
+                    received += len(chunk)
+                    if received > source["size"]:
+                        raise _SourceChanged("Source size changed during download.")
+                    output.write(chunk)
+                    now = time.monotonic()
+                    if now - last_touch >= 60:
+                        os.utime(temporary, None)
+                        last_touch = now
+                    progress.put((source["key"], received))
             if received != source["size"]:
                 raise _SourceChanged("Source size changed during download.")
             output.flush()
@@ -481,6 +532,8 @@ def _download_source(source: dict, address: str, target: Path, progress: queue.Q
     except requests.RequestException:
         raise RuntimeError("Source request failed. Retry the download.") from None
     finally:
+        if owned_session is not None:
+            owned_session.close()
         if temporary is not None:
             temporary.unlink(missing_ok=True)
 
@@ -574,86 +627,104 @@ def _run_output_copy(
     progress = queue.Queue()
     stop = threading.Event()
     copied = 0
-    with ThreadPoolExecutor(max_workers=_DOWNLOAD_WORKERS) as pool:
-        try:
-            for attempt in range(_SOURCE_DOWNLOAD_ATTEMPTS):
-                failed = {}
-                waiting = deque(pending)
-                buffered = deque()
-                futures = {}
-                while waiting or buffered or futures:
-                    _poll_download_actions()
-                    # Start already signed files before a refill request so
-                    # signing latency cannot idle a newly available worker.
-                    while buffered and len(futures) < _DOWNLOAD_WORKERS:
-                        relative, address, signed_at, safe_age = buffered.popleft()
-                        if time.monotonic() - signed_at >= safe_age:
-                            waiting.appendleft(relative)
-                            continue
-                        future = pool.submit(_download_source, sources[relative], address, pending[relative], progress, stop)
-                        futures[future] = relative
-                    if waiting and len(buffered) < _DOWNLOAD_WORKERS:
-                        count = min(_SOURCE_URL_BATCH_LIMIT, _DOWNLOAD_WORKERS * 2 - len(buffered), len(waiting))
-                        batch = [waiting.popleft() for _ in range(count)]
-                        signed_at = time.monotonic()
-                        body = _job_api_request("POST", "/source_urls", json={"sources": [
-                            {"frame": sources[relative]["frame"], "key": sources[relative]["key"]}
-                            for relative in batch
-                        ]})
-                        urls = body.get("urls")
-                        if not isinstance(urls, list) or len(urls) != len(batch):
-                            raise RuntimeError("Invalid source URL response")
-                        safe_age = 300
-                        if "expires_in" in body:
-                            if type(body["expires_in"]) is not int or body["expires_in"] <= 120:
-                                raise RuntimeError("Invalid source URL lifetime")
-                            safe_age = body["expires_in"] - 120
-                        entries = {}
-                        for entry in urls:
-                            if not isinstance(entry, dict) or not isinstance(entry.get("key"), str) or entry["key"] in entries or not isinstance(entry.get("url"), str):
+    storage_sessions = _StorageSessionPool()
+    try:
+        with ThreadPoolExecutor(max_workers=_DOWNLOAD_WORKERS) as pool:
+            try:
+                for attempt in range(_SOURCE_DOWNLOAD_ATTEMPTS):
+                    failed = {}
+                    waiting = deque(pending)
+                    buffered = deque()
+                    futures = {}
+                    while waiting or buffered or futures:
+                        _poll_download_actions()
+                        # Start already signed files before a refill request so
+                        # signing latency cannot idle a newly available worker.
+                        expired = []
+                        while buffered and len(futures) < _DOWNLOAD_WORKERS:
+                            relative, address, signed_at, safe_age = buffered.popleft()
+                            if time.monotonic() - signed_at >= safe_age:
+                                expired.append(relative)
+                                continue
+                            future = pool.submit(
+                                _download_source,
+                                sources[relative],
+                                address,
+                                pending[relative],
+                                progress,
+                                stop,
+                                storage_sessions,
+                            )
+                            futures[future] = relative
+                        if expired:
+                            waiting.extendleft(reversed(expired))
+                        if waiting and len(buffered) < _DOWNLOAD_WORKERS:
+                            count = min(_SOURCE_URL_BATCH_LIMIT, len(waiting))
+                            batch = [waiting.popleft() for _ in range(count)]
+                            signed_at = time.monotonic()
+                            body = _job_api_request("POST", "/source_urls", json={"sources": [
+                                {"frame": sources[relative]["frame"], "key": sources[relative]["key"]}
+                                for relative in batch
+                            ]})
+                            urls = body.get("urls")
+                            if not isinstance(urls, list) or len(urls) != len(batch):
                                 raise RuntimeError("Invalid source URL response")
-                            entries[entry["key"]] = entry
-                        for relative in batch:
-                            source = sources[relative]
-                            entry = entries.get(source["key"])
-                            if entry is None or entry.get("frame") != source["frame"]:
-                                raise RuntimeError("Source URL identity does not match the manifest")
-                        buffered.extend((relative, entries[sources[relative]["key"]]["url"], signed_at, safe_age) for relative in batch)
-                        continue
-                    done, _ = wait(futures, timeout=0.1, return_when=FIRST_COMPLETED)
-                    while True:
-                        try:
-                            key, count = progress.get_nowait()
-                        except queue.Empty:
-                            break
-                        received_bytes += count - received[key]
-                        received[key] = count
-                        logger.transfer_progress(received_bytes, total_bytes)
-                    for future in done:
-                        relative = futures.pop(future)
-                        try:
-                            future.result()
-                        except _SourceChanged:
-                            logger.info(f"Output '{relative}' changed or disappeared; deferring it until the next listing.")
-                            if state is not None:
-                                state.deferred_files.add(relative)
-                        except _SourceDownloadFailed as exc:
-                            failed[relative] = pending[relative]
-                            failure = exc
-                        else:
-                            copied += 1
-                            if state is not None:
-                                state.downloaded_files.add(relative)
-                                state.last_copy_count = copied
-                if not failed:
-                    break
-                if attempt == _SOURCE_DOWNLOAD_ATTEMPTS - 1:
-                    raise failure
-                pending = failed
-                logger.warning(f"Retrying {len(failed)} failed output download(s) with fresh URLs.")
-                _wait_for_download_actions(attempt + 1)
-        finally:
-            stop.set()
+                            safe_age = 300
+                            if "expires_in" in body:
+                                if type(body["expires_in"]) is not int or body["expires_in"] <= 120:
+                                    raise RuntimeError("Invalid source URL lifetime")
+                                safe_age = body["expires_in"] - 120
+                            entries = {}
+                            for entry in urls:
+                                if not isinstance(entry, dict) or not isinstance(entry.get("key"), str) or entry["key"] in entries or not isinstance(entry.get("url"), str):
+                                    raise RuntimeError("Invalid source URL response")
+                                entries[entry["key"]] = entry
+                            for relative in batch:
+                                source = sources[relative]
+                                entry = entries.get(source["key"])
+                                if entry is None or entry.get("frame") != source["frame"]:
+                                    raise RuntimeError("Source URL identity does not match the manifest")
+                            buffered.extend((relative, entries[sources[relative]["key"]]["url"], signed_at, safe_age) for relative in batch)
+                            continue
+                        done, _ = wait(futures, timeout=0.1, return_when=FIRST_COMPLETED)
+                        progressed = False
+                        while True:
+                            try:
+                                key, count = progress.get_nowait()
+                            except queue.Empty:
+                                break
+                            received_bytes += count - received[key]
+                            received[key] = count
+                            progressed = True
+                        if progressed:
+                            logger.transfer_progress(received_bytes, total_bytes)
+                        for future in done:
+                            relative = futures.pop(future)
+                            try:
+                                future.result()
+                            except _SourceChanged:
+                                logger.info(f"Output '{relative}' changed or disappeared; deferring it until the next listing.")
+                                if state is not None:
+                                    state.deferred_files.add(relative)
+                            except _SourceDownloadFailed as exc:
+                                failed[relative] = pending[relative]
+                                failure = exc
+                            else:
+                                copied += 1
+                                if state is not None:
+                                    state.downloaded_files.add(relative)
+                                    state.last_copy_count = copied
+                    if not failed:
+                        break
+                    if attempt == _SOURCE_DOWNLOAD_ATTEMPTS - 1:
+                        raise failure
+                    pending = failed
+                    logger.warning(f"Retrying {len(failed)} failed output download(s) with fresh URLs.")
+                    _wait_for_download_actions(attempt + 1)
+            finally:
+                stop.set()
+    finally:
+        storage_sessions.close()
     if state is not None:
         state.visible_frame_numbers = _output_frame_numbers([
             relative for relative in files if relative not in state.deferred_files
