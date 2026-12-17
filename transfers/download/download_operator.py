@@ -8,6 +8,7 @@ from ...utils.worker_utils import launch_worker_secure
 from ...environment import environment_handoff_values, profile_for_environment
 from ...utils.prefs import get_prefs, get_addon_dir
 from ...storage import Storage
+from .open_output import SUPERLUMINAL_OT_OpenDownloadedFrame, SUPERLUMINAL_OT_PickDownloadedFrame
 
 
 class SUPERLUMINAL_OT_DownloadJob(bpy.types.Operator):
@@ -102,7 +103,11 @@ class SUPERLUMINAL_OT_DownloadJob(bpy.types.Operator):
         return {"FINISHED"}
 
 
-classes = (SUPERLUMINAL_OT_DownloadJob,)
+classes = (
+    SUPERLUMINAL_OT_DownloadJob,
+    SUPERLUMINAL_OT_OpenDownloadedFrame,
+    SUPERLUMINAL_OT_PickDownloadedFrame,
+)
 
 
 def register() -> None:

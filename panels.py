@@ -668,6 +668,7 @@ class SUPERLUMINAL_PT_Jobs(bpy.types.Panel):
         )
         op2.job_id = job_id
         op2.job_name = job_name
+        box.operator("superluminal.open_downloaded_frame", text="Open Downloaded Frame…", icon="IMAGE_DATA")
 
 
 classes = (
