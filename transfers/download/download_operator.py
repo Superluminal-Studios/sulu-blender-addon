@@ -8,6 +8,9 @@ from ...utils.worker_utils import launch_worker_secure
 from ...environment import environment_handoff_values, profile_for_environment
 from ...utils.prefs import get_prefs, get_addon_dir
 from ...storage import Storage
+from .movie_operator import (
+    SUPERLUMINAL_OT_CreateLocalMovie, SUPERLUMINAL_OT_ConfirmLocalMovie, draw_movie_command,
+)
 from .open_output import SUPERLUMINAL_OT_OpenDownloadedFrame, SUPERLUMINAL_OT_PickDownloadedFrame
 
 
@@ -107,14 +110,18 @@ classes = (
     SUPERLUMINAL_OT_DownloadJob,
     SUPERLUMINAL_OT_OpenDownloadedFrame,
     SUPERLUMINAL_OT_PickDownloadedFrame,
+    SUPERLUMINAL_OT_ConfirmLocalMovie,
+    SUPERLUMINAL_OT_CreateLocalMovie,
 )
 
 
 def register() -> None:
     for cls in classes:
         bpy.utils.register_class(cls)
+    bpy.types.TOPBAR_MT_render.append(draw_movie_command)
 
 
 def unregister() -> None:
+    bpy.types.TOPBAR_MT_render.remove(draw_movie_command)
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
