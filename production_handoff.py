@@ -83,6 +83,7 @@ FORBIDDEN_SECRET_KEYS = frozenset(
     }
 )
 
+_SAFE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _MANUAL_REF_RE = re.compile(
     r"^(?:(?P<project>[A-Za-z0-9_-]{1,128})[:/])?"
     r"(?P<job>[A-Za-z0-9_-]{1,128})"
@@ -232,6 +233,30 @@ def _optional_safe_id(value: object, label: str) -> Optional[str]:
         raise HandoffError("invalid_handoff", str(exc)) from None
 
 
+def _is_digest_revision_id(value: str) -> bool:
+    return bool(_SAFE_DIGEST_RE.fullmatch(value))
+
+
+def _safe_revision_identifier(value: object, label: str = "revision reference") -> str:
+    if not isinstance(value, str) or any(ord(ch) <= 0x1F or ord(ch) == 0x7F for ch in value):
+        raise ValueError(f"Invalid {label}")
+    text = value.strip()
+    if _is_digest_revision_id(text):
+        return text
+    return safe_identifier(text, label)
+
+
+def _optional_safe_revision_id(
+    value: object, label: str = "revision reference"
+) -> Optional[str]:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    try:
+        return _safe_revision_identifier(value, label)
+    except ValueError as exc:
+        raise HandoffError("invalid_handoff", str(exc)) from None
+
+
 def extract_account_id_from_jwt(token: object) -> str:
     """Decode the PocketBase user record ID from a JWT payload without exposing the token."""
     raw = str(token or "").strip()
@@ -274,7 +299,7 @@ def encode_handoff_reference(ref: ProductionHandoffRef) -> str:
     if ref.element_id:
         payload["elementId"] = safe_identifier(ref.element_id, "element reference")
     if ref.revision_id:
-        payload["revisionId"] = safe_identifier(ref.revision_id, "revision reference")
+        payload["revisionId"] = _safe_revision_identifier(ref.revision_id, "revision reference")
     if ref.frame is not None:
         payload["frame"] = _parse_int(ref.frame, "frame number")
     encoded = (
@@ -346,7 +371,7 @@ def _parse_structured_payload(data: Mapping[str, object]) -> ProductionHandoffRe
     project_sqid = _optional_safe_id(data.get("projectSqid"), "project sqid")
     task_id = _optional_safe_id(data.get("taskId"), "task reference")
     element_id = _optional_safe_id(data.get("elementId"), "element reference")
-    revision_id = _optional_safe_id(data.get("revisionId"), "revision reference")
+    revision_id = _optional_safe_revision_id(data.get("revisionId"), "revision reference")
     raw_frame = data.get("frame")
     frame = None if raw_frame is None else _parse_int(raw_frame, "frame number")
 
@@ -685,18 +710,58 @@ def _check_http_response(response: Any, *, resource_label: str) -> Mapping[str, 
     return payload
 
 
-def _extract_job_from_payload(payload: Mapping[str, object], job_id: str) -> Optional[Mapping[str, object]]:
+def _job_candidate_matches(
+    candidate: Mapping[str, object],
+    job_id: str,
+    *,
+    allow_missing_id: bool = False,
+) -> bool:
+    cand_id = str(candidate.get("id") or "").strip()
+    cand_queue_id = str(candidate.get("queue_job_id") or "").strip()
+    if cand_id or cand_queue_id:
+        return cand_id == job_id or cand_queue_id == job_id
+    return allow_missing_id
+
+
+def _extract_job_from_container(
+    container: Mapping[str, object],
+    job_id: str,
+) -> Optional[Mapping[str, object]]:
+    job_data = container.get("job_data")
+    if isinstance(job_data, Mapping) and _job_candidate_matches(job_data, job_id):
+        return job_data
+    named = container.get(job_id)
+    if isinstance(named, Mapping) and _job_candidate_matches(
+        named, job_id, allow_missing_id=True
+    ):
+        return named
+    if _job_candidate_matches(container, job_id):
+        return container
+    return None
+
+
+def _extract_job_from_payload(
+    payload: Mapping[str, object], job_id: str
+) -> Optional[Mapping[str, object]]:
     body = payload.get("body")
     if isinstance(body, Mapping):
-        if job_id in body and isinstance(body[job_id], Mapping):
-            return body[job_id]
-        if str(body.get("id") or "").strip() == job_id:
-            return body
-    if isinstance(payload.get("job"), Mapping):
-        candidate = payload["job"]
-        if not candidate.get("id") or str(candidate.get("id")).strip() == job_id:
-            return candidate
-    if str(payload.get("id") or "").strip() == job_id:
+        found = _extract_job_from_container(body, job_id)
+        if found is not None:
+            return found
+    data = payload.get("data")
+    if isinstance(data, Mapping):
+        found = _extract_job_from_container(data, job_id)
+        if found is not None:
+            return found
+    job_data = payload.get("job_data")
+    if isinstance(job_data, Mapping) and _job_candidate_matches(job_data, job_id):
+        return job_data
+    job = payload.get("job")
+    if isinstance(job, Mapping) and _job_candidate_matches(
+        job, job_id, allow_missing_id=True
+    ):
+        return job
+    if _job_candidate_matches(payload, job_id):
         return payload
     return None
 
@@ -718,7 +783,7 @@ def resolve_handoff_server_side(
 
     if profile.render_coordinator:
         job_endpoint = f"{api_url}/api/render/v1/browser/jobs/{quote(org_id, safe='')}"
-        params: dict[str, object] = {"project_id": project_id, "job_id": job_id, "limit": 200}
+        params: dict[str, object] = {"project_id": project_id, "limit": 200}
     else:
         job_endpoint = f"{api_url}/api/jobs/{quote(org_id, safe='')}/{quote(job_id, safe='')}"
         params = {"project_id": project_id, "view": "addon"}
@@ -808,7 +873,7 @@ def resolve_handoff_server_side(
         or ref.element_id,
         "element reference",
     )
-    revision_id = _optional_safe_id(
+    revision_id = _optional_safe_revision_id(
         prod_task_map.get("revision_id")
         or prod_task_map.get("revisionId")
         or job.get("production_revision_id")
@@ -829,12 +894,20 @@ def resolve_handoff_server_side(
 
     # Resolve/verify the authorized UPD task revision server-side when task or revision context is present.
     if task_id and revision_id:
-        revision_endpoint = (
-            f"{api_url}/api/production/projects/{quote(project_id, safe='')}"
-            f"/tasks/{quote(task_id, safe='')}/revisions/{quote(revision_id, safe='')}"
-        )
-        validate_api_url(profile.key, revision_endpoint)
-        rev_response = requester("GET", revision_endpoint, params={"job_id": job_id})
+        if _is_digest_revision_id(revision_id):
+            revision_endpoint = (
+                f"{api_url}/api/production/projects/{quote(project_id, safe='')}"
+                f"/owners/task/{quote(task_id, safe='')}/description-versions/{quote(revision_id, safe='')}"
+            )
+            validate_api_url(profile.key, revision_endpoint)
+            rev_response = requester("GET", revision_endpoint)
+        else:
+            revision_endpoint = (
+                f"{api_url}/api/production/projects/{quote(project_id, safe='')}"
+                f"/tasks/{quote(task_id, safe='')}/revisions/{quote(revision_id, safe='')}"
+            )
+            validate_api_url(profile.key, revision_endpoint)
+            rev_response = requester("GET", revision_endpoint, params={"job_id": job_id})
         rev_payload = _check_http_response(
             rev_response,
             resource_label=f"task revision '{revision_id}'",
@@ -858,8 +931,18 @@ def resolve_handoff_server_side(
                 f"Task revision '{revision_id}' belongs to another project.",
                 details={"revision_project_ids": sorted(all_rev_project_ids)},
             )
+        rev_owner = rev_payload.get("owner")
+        rev_owner_map = rev_owner if isinstance(rev_owner, Mapping) else {}
+        rev_owner_kind = str(rev_owner_map.get("kind") or "").strip()
+        if rev_owner_kind and rev_owner_kind != "task":
+            raise HandoffError(
+                "invalid_handoff",
+                f"Revision '{revision_id}' does not belong to task '{task_id}'.",
+            )
         rev_task = _optional_safe_id(
-            rev_payload.get("task_id") or rev_payload.get("taskId"),
+            rev_payload.get("task_id")
+            or rev_payload.get("taskId")
+            or rev_owner_map.get("id"),
             "task reference",
         )
         if rev_task and rev_task != task_id:
@@ -867,16 +950,30 @@ def resolve_handoff_server_side(
                 "invalid_handoff",
                 f"Revision '{revision_id}' does not belong to task '{task_id}'.",
             )
+        rev_version = rev_payload.get("version")
+        rev_version_map = rev_version if isinstance(rev_version, Mapping) else {}
+        reported_rev_id = _optional_safe_revision_id(
+            rev_payload.get("id") or rev_version_map.get("digest"),
+            "revision reference",
+        )
+        if reported_rev_id and reported_rev_id != revision_id:
+            raise HandoffError(
+                "invalid_handoff",
+                f"Server reported revision '{reported_rev_id}', expected '{revision_id}'.",
+            )
         rev_element = _optional_safe_id(
             rev_payload.get("element_id") or rev_payload.get("elementId"),
             "element reference",
         )
         if rev_element:
             element_id = rev_element
-        if isinstance(rev_payload.get("revision_number"), int) and not isinstance(
-            rev_payload.get("revision_number"), bool
-        ):
-            revision_number = int(rev_payload["revision_number"])
+        rev_number_raw = (
+            rev_payload.get("revision_number")
+            if rev_payload.get("revision_number") is not None
+            else rev_version_map.get("number")
+        )
+        if isinstance(rev_number_raw, int) and not isinstance(rev_number_raw, bool):
+            revision_number = int(rev_number_raw)
 
     resolved_project_sqid = (
         str(session.project_sqid or "").strip()
@@ -913,7 +1010,7 @@ def resolve_handoff_server_side(
         server_has_outputs = finished_tasks > 0
 
     job_name = str(job.get("name") or f"job_{job_id}").strip() or f"job_{job_id}"
-    job_status = str(job.get("status") or "unknown").strip()
+    job_status = str(job.get("status") or job.get("effective_status") or "unknown").strip()
 
     return ResolvedProductionHandoff(
         ref=ref,

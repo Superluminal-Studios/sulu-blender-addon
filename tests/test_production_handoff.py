@@ -647,6 +647,8 @@ class ProductionHandoffTests(unittest.TestCase):
 
         def fake_paged_request(_method, url, params=None, **_kwargs):
             self.assertEqual(url, "https://lab-api.superlumin.al/api/render/v1/browser/jobs/org_studio")
+            self.assertNotIn("job_id", params or {})
+            self.assertTrue(set((params or {}).keys()).issubset({"project_id", "limit", "cursor"}))
             if not (params or {}).get("cursor"):
                 return _FakeResponse(
                     200,
@@ -1106,6 +1108,348 @@ class ProductionHandoffTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "server_error")
         self.assertEqual(page_count, handoff_mod.MAX_JOB_LIST_PAGES)
         self.assertIn("pagination", ctx.exception.message.lower())
+
+    def test_production_body_job_data_envelope_resolution_and_scope_checks(self) -> None:
+        ref = handoff_mod.parse_handoff_reference(
+            json.dumps(
+                {
+                    "schema": handoff_mod.HANDOFF_SCHEMA,
+                    "environment": "production",
+                    "origin": "https://superlumin.al",
+                    "accountId": "usr_artist_7",
+                    "projectId": "proj_alpha",
+                    "projectSqid": "sq_alpha",
+                    "jobId": "lighthouse",
+                    "frame": 1,
+                }
+            )
+        )
+        seen: list[tuple[str, str, dict]] = []
+
+        def prod_request(method: str, url: str, params: dict | None = None, **_kwargs):
+            seen.append((method, url, dict(params or {})))
+            self.assertEqual(url, "https://api.superlumin.al/api/jobs/org_studio/lighthouse")
+            self.assertEqual(params, {"project_id": "proj_alpha", "view": "addon"})
+            return _FakeResponse(
+                200,
+                {
+                    "status": "success",
+                    "body": {
+                        "job_data": {
+                            "id": "lighthouse",
+                            "name": "Lighthouse",
+                            "status": "finished",
+                            "effective_status": "finished",
+                            "organization_id": "org_studio",
+                            "project_id": "proj_alpha",
+                            "project_sqid": "sq_alpha",
+                            "frame_start": 1,
+                            "frame_end": 1,
+                            "frame_step": 1,
+                            "tasks": {"queued": 0, "running": 0, "finished": 1, "paused": 0, "error": 0},
+                        },
+                        "machine_data": {},
+                        "operations": [],
+                        "webhooks": [],
+                        "tasks": {"paused": {}, "queued": {}, "running": {}, "finished": {}, "error": {}},
+                    },
+                },
+            )
+
+        resolved = handoff_mod.resolve_handoff_server_side(ref, self.session, request_fn=prod_request)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(resolved.job_id, "lighthouse")
+        self.assertEqual(resolved.job_name, "Lighthouse")
+        self.assertEqual(resolved.job_status, "finished")
+        self.assertEqual(resolved.expected_frames, (1,))
+        self.assertTrue(resolved.server_has_outputs)
+
+        # Manual fallback also resolves the exact body.job_data envelope
+        manual_ref = handoff_mod.parse_handoff_reference(
+            "proj_alpha:lighthouse#frame=1",
+            active_environment="production",
+            active_account_id="usr_artist_7",
+            active_project_id="proj_alpha",
+            active_project_sqid="sq_alpha",
+        )
+        manual_resolved = handoff_mod.resolve_handoff_server_side(
+            manual_ref, self.session, request_fn=prod_request
+        )
+        self.assertEqual(manual_resolved.job_id, "lighthouse")
+        self.assertEqual(manual_resolved.target_frame, 1)
+
+        # Mismatched project inside body.job_data is still rejected
+        with self.assertRaises(handoff_mod.HandoffError) as proj_ctx:
+            handoff_mod.resolve_handoff_server_side(
+                ref,
+                self.session,
+                request_fn=lambda *_a, **_k: _FakeResponse(
+                    200,
+                    {
+                        "status": "success",
+                        "body": {
+                            "job_data": {
+                                "id": "lighthouse",
+                                "organization_id": "org_studio",
+                                "project_id": "proj_other",
+                            }
+                        },
+                    },
+                ),
+            )
+        self.assertEqual(proj_ctx.exception.code, "project_mismatch")
+
+        # Mismatched job id inside body.job_data is rejected as job_not_found
+        with self.assertRaises(handoff_mod.HandoffError) as id_ctx:
+            handoff_mod.resolve_handoff_server_side(
+                ref,
+                self.session,
+                request_fn=lambda *_a, **_k: _FakeResponse(
+                    200,
+                    {
+                        "status": "success",
+                        "body": {
+                            "job_data": {
+                                "id": "different_job",
+                                "organization_id": "org_studio",
+                                "project_id": "proj_alpha",
+                            }
+                        },
+                    },
+                ),
+            )
+        self.assertEqual(id_ctx.exception.code, "job_not_found")
+
+        # data.job_data envelope also extracts cleanly
+        data_resolved = handoff_mod.resolve_handoff_server_side(
+            ref,
+            self.session,
+            request_fn=lambda *_a, **_k: _FakeResponse(
+                200,
+                {
+                    "data": {
+                        "job_data": {
+                            "id": "lighthouse",
+                            "name": "Lighthouse Data",
+                            "effective_status": "finished",
+                            "organization_id": "org_studio",
+                            "project_id": "proj_alpha",
+                            "project_sqid": "sq_alpha",
+                        }
+                    }
+                },
+            ),
+        )
+        self.assertEqual(data_resolved.job_name, "Lighthouse Data")
+        self.assertEqual(data_resolved.job_status, "finished")
+
+    def test_coordinator_list_omits_rejected_job_id_param_and_resolves_web_digest_token(self) -> None:
+        digest = "sha256:f542db98b7708606294e233bee83a020c08e2447c53f720c8b90210497870da9"
+        web_payload = {
+            "schema": handoff_mod.HANDOFF_SCHEMA,
+            "environment": "test",
+            "origin": "https://lab.superlumin.al",
+            "accountId": "45wtef3t8i121sa",
+            "projectId": "pf2bg50j225c823",
+            "projectSqid": "proof-harness",
+            "jobId": "lighthouse",
+            "taskId": "ta_01M8QYSCRY5S16MW7PBY0NJ3S7",
+            "revisionId": digest,
+            "frame": 1,
+        }
+        web_token = (
+            handoff_mod.HANDOFF_TOKEN_PREFIX
+            + base64.urlsafe_b64encode(
+                json.dumps(web_payload, separators=(",", ":")).encode("utf-8")
+            )
+            .decode("ascii")
+            .rstrip("=")
+        )
+        parsed = handoff_mod.parse_handoff_reference(web_token)
+        self.assertEqual(parsed.revision_id, digest)
+        re_encoded = handoff_mod.encode_handoff_reference(parsed)
+        self.assertEqual(handoff_mod.parse_handoff_reference(re_encoded), parsed)
+
+        test_session = handoff_mod.SessionContext(
+            environment="test",
+            account_id="45wtef3t8i121sa",
+            project_id="pf2bg50j225c823",
+            project_sqid="proof-harness",
+            organization_id="4k0bwwt563ea889",
+        )
+        seen_calls: list[tuple[str, str, dict | None]] = []
+
+        def strict_server(method: str, url: str, params: dict | None = None, **_kwargs):
+            seen_calls.append((method, url, dict(params) if params is not None else None))
+            if url == "https://lab-api.superlumin.al/api/render/v1/browser/jobs/4k0bwwt563ea889":
+                # Mirror user_render_browser.go:454: any param outside {cursor, limit, project_id} is 404.
+                if params and not set(params.keys()).issubset({"cursor", "limit", "project_id"}):
+                    return _FakeResponse(404, {"code": "NOT_FOUND"})
+                return _FakeResponse(
+                    200,
+                    {
+                        "status": "success",
+                        "body": {
+                            "lighthouse": {
+                                "id": "lighthouse",
+                                "queue_job_id": "lighthouse",
+                                "name": "Lighthouse",
+                                "status": "finished",
+                                "organization_id": "4k0bwwt563ea889",
+                                "project_id": "pf2bg50j225c823",
+                                "start": 1,
+                                "end": 1,
+                                "frame_step": 1,
+                                "finished_tasks": 1,
+                            }
+                        },
+                        "next_cursor": None,
+                    },
+                )
+            if (
+                url
+                == "https://lab-api.superlumin.al/api/production/projects/pf2bg50j225c823"
+                "/owners/task/ta_01M8QYSCRY5S16MW7PBY0NJ3S7/description-versions/"
+                "sha256%3Af542db98b7708606294e233bee83a020c08e2447c53f720c8b90210497870da9"
+            ):
+                # Mirror production_description_versions_routes.go:96: opening a revision takes no query.
+                if params:
+                    return _FakeResponse(400, {"code": "invalid_query"})
+                return _FakeResponse(
+                    200,
+                    {
+                        "schema": "sulu.production.owner-description-version/1",
+                        "projectId": "pf2bg50j225c823",
+                        "owner": {
+                            "kind": "task",
+                            "id": "ta_01M8QYSCRY5S16MW7PBY0NJ3S7",
+                            "name": "Comp",
+                        },
+                        "id": digest,
+                        "version": {"number": 8, "digest": digest},
+                    },
+                )
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        resolved = handoff_mod.resolve_handoff_server_side(
+            parsed, test_session, request_fn=strict_server
+        )
+        self.assertEqual(len(seen_calls), 2)
+        self.assertEqual(seen_calls[0][2], {"project_id": "pf2bg50j225c823", "limit": 200})
+        self.assertIsNone(seen_calls[1][2])
+        self.assertEqual(resolved.job_id, "lighthouse")
+        self.assertEqual(resolved.task_id, "ta_01M8QYSCRY5S16MW7PBY0NJ3S7")
+        self.assertEqual(resolved.revision_id, digest)
+        self.assertEqual(resolved.revision_number, 8)
+        self.assertEqual(resolved.target_frame, 1)
+        self.assertEqual(resolved.expected_frames, (1,))
+
+        # Reject invalid digest syntax or colons in non-revision identifiers
+        for bad_rev in (
+            "sha256:short",
+            "sha256:F542db98b7708606294e233bee83a020c08e2447c53f720c8b90210497870da9",
+            "md5:f542db98b7708606294e233bee83a020",
+            "foo:bar",
+            "sha256:../etc/passwd",
+            f"{digest}\n",
+        ):
+            with self.assertRaises(handoff_mod.HandoffError) as bad_ctx:
+                handoff_mod.parse_handoff_reference(
+                    json.dumps({**web_payload, "revisionId": bad_rev})
+                )
+            self.assertEqual(bad_ctx.exception.code, "invalid_handoff", bad_rev)
+
+        for non_rev_field in ("accountId", "projectId", "jobId", "taskId", "elementId"):
+            with self.assertRaises(handoff_mod.HandoffError) as field_ctx:
+                handoff_mod.parse_handoff_reference(
+                    json.dumps({**web_payload, non_rev_field: digest})
+                )
+            self.assertEqual(field_ctx.exception.code, "invalid_handoff", non_rev_field)
+
+    def test_eighteen_wrong_scope_cases_stop_before_any_network_io(self) -> None:
+        digest = "sha256:f542db98b7708606294e233bee83a020c08e2447c53f720c8b90210497870da9"
+        base_contexts = (
+            ("viaTaskPage", {"taskId": "ta_01M8QYSCRY5S16MW7PBY0NJ3S7", "revisionId": digest}),
+            ("viaViewer", {}),
+            ("viaSafeId", {"taskId": "ta_01M8QYSCRY5S16MW7PBY0NJ3S7", "revisionId": "rev_004"}),
+        )
+        profiles = (
+            ("production", "https://superlumin.al", "test"),
+            ("test", "https://lab.superlumin.al", "production"),
+        )
+        blocked_count = 0
+        network_calls = 0
+
+        def fail_on_io(*_args, **_kwargs):
+            nonlocal network_calls
+            network_calls += 1
+            raise AssertionError("Scope refusal must stop before any network I/O")
+
+        for _kind, extra in base_contexts:
+            for env_key, origin, other_env in profiles:
+                payload = {
+                    "schema": handoff_mod.HANDOFF_SCHEMA,
+                    "environment": env_key,
+                    "origin": origin,
+                    "accountId": "45wtef3t8i121sa",
+                    "projectId": "pf2bg50j225c823",
+                    "projectSqid": "proof-harness",
+                    "jobId": "lighthouse",
+                    "frame": 1,
+                    **extra,
+                }
+                token = (
+                    handoff_mod.HANDOFF_TOKEN_PREFIX
+                    + base64.urlsafe_b64encode(
+                        json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                    )
+                    .decode("ascii")
+                    .rstrip("=")
+                )
+                ref = handoff_mod.parse_handoff_reference(token)
+
+                wrong_sessions = (
+                    (
+                        "account_mismatch",
+                        handoff_mod.SessionContext(
+                            environment=env_key,
+                            account_id="usr_wrong_account",
+                            project_id="pf2bg50j225c823",
+                            project_sqid="proof-harness",
+                            organization_id="4k0bwwt563ea889",
+                        ),
+                    ),
+                    (
+                        "environment_mismatch",
+                        handoff_mod.SessionContext(
+                            environment=other_env,
+                            account_id="45wtef3t8i121sa",
+                            project_id="pf2bg50j225c823",
+                            project_sqid="proof-harness",
+                            organization_id="4k0bwwt563ea889",
+                        ),
+                    ),
+                    (
+                        "project_mismatch",
+                        handoff_mod.SessionContext(
+                            environment=env_key,
+                            account_id="45wtef3t8i121sa",
+                            project_id="proj_wrong_project",
+                            project_sqid="other-sqid",
+                            organization_id="4k0bwwt563ea889",
+                        ),
+                    ),
+                )
+                for expected_code, wrong_session in wrong_sessions:
+                    with self.assertRaises(handoff_mod.HandoffError) as ctx:
+                        handoff_mod.resolve_handoff_server_side(
+                            ref, wrong_session, request_fn=fail_on_io
+                        )
+                    self.assertEqual(ctx.exception.code, expected_code)
+                    blocked_count += 1
+
+        self.assertEqual(blocked_count, 18)
+        self.assertEqual(network_calls, 0)
 
 
 if __name__ == "__main__":
