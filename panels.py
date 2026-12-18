@@ -13,6 +13,10 @@ from .icons import get_icon_id, get_fallback_icon
 
 from .utils.job_list import get_indexed_item
 from .utils.project_scan import human_shorten, scan_dependencies_fast
+from .production_handoff import (
+    get_handoff_runtime_snapshot,
+    handoff_auth_scope_from_storage,
+)
 
 addons_to_send: list[str] = []
 
@@ -597,6 +601,98 @@ class SUPERLUMINAL_PT_Jobs(bpy.types.Panel):
         tools.separator()
         tools.menu("SUPERLUMINAL_MT_job_columns", text="", icon="DOWNARROW_HLT")
 
+        if logged_in:
+            handoff_box = layout.box()
+            handoff_box.use_property_split = False
+            handoff_box.label(text="Web Handoff Reference", icon="LINKED")
+            wm = context.window_manager
+            input_row = handoff_box.row(align=True)
+            if hasattr(wm, "superluminal_handoff_input"):
+                input_row.prop(wm, "superluminal_handoff_input", text="")
+            paste_op = input_row.operator(
+                "superluminal.apply_production_handoff",
+                text="",
+                icon="PASTEDOWN",
+            )
+            paste_op.from_clipboard = True
+            apply_op = input_row.operator(
+                "superluminal.apply_production_handoff",
+                text="Apply",
+                icon="CHECKMARK",
+            )
+            apply_op.from_clipboard = False
+
+            try:
+                auth_scope = handoff_auth_scope_from_storage()
+            except RuntimeError:
+                auth_scope = None
+            snapshot = (
+                get_handoff_runtime_snapshot(auth_scope)
+                if auth_scope is not None
+                else None
+            )
+            if snapshot and snapshot.error_message:
+                err_row = handoff_box.row()
+                err_row.alert = True
+                err_row.label(text=snapshot.error_message, icon="ERROR")
+            elif snapshot and snapshot.resolved is not None:
+                resolved = snapshot.resolved
+                handoff_box.label(
+                    text=f"Job: {resolved.job_name} ({resolved.job_id})",
+                    icon="CHECKMARK",
+                )
+                context_parts = []
+                if resolved.task_id:
+                    context_parts.append(f"Task {resolved.task_id}")
+                if resolved.revision_id:
+                    rev_text = (
+                        f"Rev #{resolved.revision_number} ({resolved.revision_id})"
+                        if resolved.revision_number is not None
+                        else f"Rev {resolved.revision_id}"
+                    )
+                    context_parts.append(rev_text)
+                if resolved.target_frame is not None:
+                    context_parts.append(f"Frame {resolved.target_frame}")
+                if context_parts:
+                    handoff_box.label(text=" | ".join(context_parts), icon="SEQUENCE")
+
+                local_status = snapshot.local_status
+                if local_status is not None:
+                    if local_status.status == "ready":
+                        open_label = (
+                            f"Open Frame {local_status.target_frame}"
+                            if local_status.target_frame is not None
+                            else "Open Handoff Frame"
+                        )
+                        handoff_box.operator(
+                            "superluminal.open_handoff_frame",
+                            text=open_label,
+                            icon="IMAGE_DATA",
+                        )
+                    else:
+                        status_row = handoff_box.row()
+                        status_row.alert = local_status.status in {
+                            "interrupted_download",
+                            "wrong_job",
+                            "unsafe_path",
+                        }
+                        status_row.label(
+                            text=local_status.message,
+                            icon="ERROR" if status_row.alert else "INFO",
+                        )
+                        if local_status.resumable:
+                            dl_op = handoff_box.operator(
+                                "superluminal.download_job",
+                                text=(
+                                    "Resume Download"
+                                    if local_status.status == "interrupted_download"
+                                    else "Download Job Output"
+                                ),
+                                icon="IMPORT",
+                            )
+                            dl_op.job_id = resolved.job_id
+                            dl_op.job_name = resolved.job_name
+
         col = layout.column()
         if jobs_updating:
             status = col.row(align=True)
@@ -700,6 +796,12 @@ def register():
         default=0,
         options={"SKIP_SAVE"},
     )
+    bpy.types.WindowManager.superluminal_handoff_input = bpy.props.StringProperty(
+        name="Handoff Reference",
+        description="Paste a Sulu handoff token, JSON payload, or manual Job ID",
+        default="",
+        options={"SKIP_SAVE"},
+    )
 
 
 def unregister():
@@ -707,6 +809,8 @@ def unregister():
     _project_scan_cache["summary"] = None
 
     # Remove WM properties first
+    if hasattr(bpy.types.WindowManager, "superluminal_handoff_input"):
+        del bpy.types.WindowManager.superluminal_handoff_input
     if hasattr(bpy.types.WindowManager, "superluminal_ui_addons"):
         del bpy.types.WindowManager.superluminal_ui_addons
     if hasattr(bpy.types.WindowManager, "superluminal_ui_addons_index"):

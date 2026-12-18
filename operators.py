@@ -26,7 +26,22 @@ from .utils.request_utils import (
     invalidate_job_refresh_context,
 )
 from .utils.project_context import ProjectContextError
-from .preferences import apply_project_context
+from .preferences import apply_project_context, refresh_jobs_collection
+from .production_handoff import (
+    HandoffError,
+    clear_handoff_runtime_state,
+    get_handoff_runtime_snapshot,
+    handoff_auth_scope,
+    handoff_auth_scope_from_storage,
+    inspect_handoff_download,
+    parse_handoff_reference,
+    resolve_handoff_server_side,
+    return_to_frame_in_scene,
+    session_context_from_storage,
+    set_handoff_runtime_error,
+    set_handoff_runtime_result,
+)
+from .transfers.download.local_outputs import still_unchanged
 
 
 def report_exception(
@@ -329,6 +344,7 @@ class SUPERLUMINAL_OT_Logout(bpy.types.Operator):
     def execute(self, context):
         Storage.enable_job_thread = False
         invalidate_job_refresh_context()
+        clear_handoff_runtime_state()
         Storage.clear()
         _flush_wm_credentials(context.window_manager)
         self.report({"INFO"}, "Signed out.")
@@ -601,6 +617,161 @@ class SUPERLUMINAL_OT_OpenBrowser(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class SUPERLUMINAL_OT_ApplyProductionHandoff(bpy.types.Operator):
+    """Verify and apply an account-scoped web handoff reference or manual Job ID"""
+
+    bl_idname = "superluminal.apply_production_handoff"
+    bl_label = "Apply Web Handoff"
+
+    handoff_text: bpy.props.StringProperty(name="Handoff Reference", default="")
+    from_clipboard: bpy.props.BoolProperty(name="Paste From Clipboard", default=False)
+
+    def execute(self, context):
+        wm = context.window_manager
+        prefs = context.preferences.addons[__package__].preferences
+        props = context.scene.superluminal_settings
+
+        try:
+            auth_context = Storage.auth_context()
+        except RuntimeError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+        raw_input = self.handoff_text
+        if self.from_clipboard:
+            raw_input = str(getattr(wm, "clipboard", "") or "")
+            if hasattr(wm, "superluminal_handoff_input"):
+                wm.superluminal_handoff_input = raw_input
+        elif not raw_input:
+            raw_input = str(getattr(wm, "superluminal_handoff_input", "") or "")
+
+        session = session_context_from_storage(getattr(prefs, "project_id", ""))
+        auth_scope = handoff_auth_scope(
+            auth_context[0],
+            auth_context[1],
+            account_id=session.account_id,
+            token=auth_context[2],
+        )
+        try:
+            handoff_ref = parse_handoff_reference(
+                raw_input,
+                active_environment=session.environment,
+                active_account_id=session.account_id,
+                active_project_id=session.project_id,
+                active_project_sqid=session.project_sqid,
+            )
+            resolved = resolve_handoff_server_side(handoff_ref, session)
+        except HandoffError as exc:
+            set_handoff_runtime_error(auth_scope, exc.code, exc.message)
+            _redraw_properties_ui()
+            self.report({"ERROR"}, exc.message)
+            return {"CANCELLED"}
+        except Exception as exc:
+            message = f"Could not resolve handoff: {exc}"
+            set_handoff_runtime_error(auth_scope, "server_error", message)
+            _redraw_properties_ui()
+            return report_exception(self, exc, message)
+
+        if not Storage.auth_context_matches(auth_context[0], auth_context[1], auth_context[2]):
+            clear_handoff_runtime_state()
+            self.report({"ERROR"}, "Your Sulu session or environment changed. Apply the handoff again.")
+            return {"CANCELLED"}
+
+        with Storage._lock:
+            jobs = dict(Storage.data.get("jobs") or {})
+            if resolved.job_id not in jobs and resolved.raw_job:
+                jobs[resolved.job_id] = dict(resolved.raw_job)
+                Storage.data["jobs"] = jobs
+        refresh_jobs_collection(prefs)
+        for index, item in enumerate(getattr(prefs, "jobs", [])):
+            if getattr(item, "id", "") == resolved.job_id:
+                prefs.active_job_index = index
+                break
+
+        download_root = bpy.path.abspath(props.download_path) if getattr(props, "download_path", "") else ""
+        local_status = inspect_handoff_download(resolved, download_root)
+        set_handoff_runtime_result(auth_scope, resolved, local_status)
+        _redraw_properties_ui()
+
+        if local_status.status == "ready":
+            self.report({"INFO"}, local_status.message)
+        else:
+            self.report({"WARNING"}, local_status.message)
+        return {"FINISHED"}
+
+
+class SUPERLUMINAL_OT_OpenHandoffFrame(bpy.types.Operator):
+    """Return to the verified handoff frame and open the downloaded output image"""
+
+    bl_idname = "superluminal.open_handoff_frame"
+    bl_label = "Open Handoff Frame"
+
+    def execute(self, context):
+        try:
+            auth_scope = handoff_auth_scope_from_storage()
+        except RuntimeError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+        snapshot = get_handoff_runtime_snapshot(auth_scope)
+        if snapshot is None or snapshot.resolved is None:
+            self.report({"WARNING"}, "Apply a verified web handoff reference first.")
+            return {"CANCELLED"}
+
+        resolved = snapshot.resolved
+        props = context.scene.superluminal_settings
+        download_root = bpy.path.abspath(props.download_path) if getattr(props, "download_path", "") else ""
+        local_status = inspect_handoff_download(resolved, download_root)
+        set_handoff_runtime_result(auth_scope, resolved, local_status)
+        _redraw_properties_ui()
+
+        if local_status.status != "ready" or not local_status.resolved_path:
+            self.report({"WARNING"}, local_status.message)
+            return {"CANCELLED"}
+
+        if local_status.verified_output is not None and not still_unchanged(
+            local_status.resolved_path,
+            local_status.verified_output,
+        ):
+            self.report({"WARNING"}, "The downloaded frame changed on disk. Apply the handoff again.")
+            return {"CANCELLED"}
+
+        ok, restored_frame, message = return_to_frame_in_scene(context.scene, local_status)
+        if not ok:
+            self.report({"WARNING"}, message)
+            return {"CANCELLED"}
+
+        try:
+            image = bpy.data.images.load(local_status.resolved_path, check_existing=False)
+        except RuntimeError:
+            self.report({"WARNING"}, "Blender could not decode the downloaded frame image.")
+            return {"CANCELLED"}
+
+        before = {w.as_pointer() for w in context.window_manager.windows}
+        try:
+            if not all(image.size):
+                self.report({"WARNING"}, "Blender could not decode the downloaded frame image.")
+                return {"CANCELLED"}
+            bpy.ops.wm.window_new()
+            created = [w for w in context.window_manager.windows if w.as_pointer() not in before]
+            if len(created) != 1:
+                self.report({"WARNING"}, "Could not open an Image Editor window for the frame.")
+                return {"CANCELLED"}
+            area = max(created[0].screen.areas, key=lambda a: a.width * a.height)
+            area.type = "IMAGE_EDITOR"
+            area.spaces.active.image = image
+        except RuntimeError:
+            self.report({"WARNING"}, "Blender could not open the downloaded frame.")
+            return {"CANCELLED"}
+        finally:
+            if not image.users:
+                bpy.data.images.remove(image)
+
+        frame_msg = f"Returned to frame {restored_frame} and opened output." if restored_frame is not None else "Opened downloaded output."
+        self.report({"INFO"}, frame_msg)
+        return {"FINISHED"}
+
+
 # -----------------------------------------------------------------------------
 #  Registration helpers
 # -----------------------------------------------------------------------------
@@ -611,8 +782,9 @@ classes = (
     SUPERLUMINAL_OT_FetchProjects,
     SUPERLUMINAL_OT_FetchProjectJobs,
     SUPERLUMINAL_OT_OpenBrowser,
-    SUPERLUMINAL_OT_OpenProjectsWebPage
-    
+    SUPERLUMINAL_OT_OpenProjectsWebPage,
+    SUPERLUMINAL_OT_ApplyProductionHandoff,
+    SUPERLUMINAL_OT_OpenHandoffFrame,
 )
 
 def _submit_poll(cls, context):

@@ -92,6 +92,47 @@ def _safe_identifier(value: object, label: str) -> str:
     return text
 
 
+def safe_identifier(value: object, label: str = "identifier") -> str:
+    """Validate and return an opaque Sulu identifier."""
+    return _safe_identifier(value, label)
+
+
+def environment_for_web_origin(value: object) -> str:
+    """Return the environment key whose configured HTTPS web origin matches *value*."""
+    for profile in _PROFILES.values():
+        if url_uses_origin(value, profile.web_url):
+            return profile.key
+    raise ValueError("Handoff origin does not match any known Sulu environment")
+
+
+def verify_environment_match(
+    expected_environment: object,
+    *,
+    actual_environment: object = None,
+    origin: object = None,
+) -> EnvironmentProfile:
+    """Verify a handoff's environment and origin against the active add-on environment."""
+    expected_key = normalize_environment(expected_environment, missing_is_default=False)
+    expected_profile = _PROFILES[expected_key]
+    if origin is not None and str(origin).strip():
+        if not url_uses_origin(origin, expected_profile.web_url):
+            raise ValueError(
+                f"Handoff origin does not match {expected_profile.label} ({expected_profile.web_url})."
+            )
+    actual_key = normalize_environment(
+        active_environment() if actual_environment is None else actual_environment,
+        missing_is_default=False,
+    )
+    actual_profile = _PROFILES[actual_key]
+    if expected_profile.key != actual_profile.key:
+        raise ValueError(
+            f"Handoff targets {expected_profile.label} ({expected_profile.web_url}), "
+            f"but Blender add-on is connected to {actual_profile.label} ({actual_profile.web_url}). "
+            "Switch environments and sign in again."
+        )
+    return expected_profile
+
+
 def _profile_handoff_values(
     profile: EnvironmentProfile,
     organization_id: object,
