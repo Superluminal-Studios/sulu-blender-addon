@@ -214,7 +214,12 @@ Manual operator path:
 2. Keep the default Production environment or explicitly choose Test.
 3. Sign in with password or browser flow for that environment.
 4. Refresh projects and select one valid project.
-5. Choose `ZIP` or `PROJECT` upload mode, then submit.
+5. Choose `ZIP` or `PROJECT` upload mode. To include prebuilt texture caches, turn on
+   **Upload Cycles texture cache (.tx)** under **Upload Settings**, then submit.
+   This is off by default. Generate caches in Cycles first using the default
+   `blender_tx` folder beside each image. Only caches matching a referenced
+   image's filename and modification time are included. Custom cache directories
+   are excluded. Cycles may ignore a cache if the timestamps change on the farm.
 6. Download finished outputs from the jobs list.
 
 Canonical verification commands:

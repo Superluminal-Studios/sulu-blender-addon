@@ -78,6 +78,15 @@ class SuperluminalSceneProperties(bpy.types.PropertyGroup):
             "• Project — upload files into a project folder; subsequent uploads only send changed files."
         ),
     )
+    upload_texture_cache: bpy.props.BoolProperty(
+        name="Upload Cycles texture cache (.tx)",
+        default=False,
+        description=(
+            "Include existing .tx files from the blender_tx folder beside each referenced "
+            "image when their modification times match. This can increase upload size. "
+            "Generate caches in Cycles before submitting"
+        ),
+    )
     automatic_project_path: bpy.props.BoolProperty(
         name="Automatic Project Path",
         default=True,

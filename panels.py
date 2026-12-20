@@ -407,6 +407,9 @@ class SUPERLUMINAL_PT_UploadSettings(bpy.types.Panel):
 
         # Upload type selector (always visible)
         layout.prop(props, "upload_type", text="Upload type")
+        cache_row = layout.row()
+        cache_row.use_property_split = False
+        cache_row.prop(props, "upload_texture_cache")
 
         # Cross-drive dependency warning (only relevant to Project uploads)
         if props.upload_type == "PROJECT":

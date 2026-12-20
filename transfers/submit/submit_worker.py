@@ -1217,6 +1217,7 @@ def _trace_and_pack(ctx: _SubmitContext) -> None:
     shorten_path = mods["shorten_path"]
     pack_blend = mods["pack_blend"]
     trace_dependencies = mods["trace_dependencies"]
+    upload_texture_cache = data.get("upload_texture_cache", False) is True
     compute_project_root = mods["compute_project_root"]
     blend_path = ctx.blend_path
     use_project = ctx.use_project
@@ -1247,7 +1248,8 @@ def _trace_and_pack(ctx: _SubmitContext) -> None:
         # submissions can skip unchanged cloud placeholders without rereading
         # the entire project first.
         dep_paths, missing_set, unreadable_dict, raw_usages, optional_set = trace_dependencies(
-            Path(blend_path), logger=logger, hydrate=False, diagnostic_report=report
+            Path(blend_path), logger=logger, hydrate=False, diagnostic_report=report,
+            upload_texture_cache=upload_texture_cache,
         )
 
         # Detect absolute paths in the blend file (PROJECT mode requires relative paths)
@@ -1522,7 +1524,8 @@ def _trace_and_pack(ctx: _SubmitContext) -> None:
 
     else:  # ZIP mode
         dep_paths, missing_set, unreadable_dict, raw_usages, optional_set = trace_dependencies(
-            Path(blend_path), logger=logger, diagnostic_report=report
+            Path(blend_path), logger=logger, diagnostic_report=report,
+            upload_texture_cache=upload_texture_cache,
         )
 
         project_root, same_drive_deps, cross_drive_deps = compute_project_root(

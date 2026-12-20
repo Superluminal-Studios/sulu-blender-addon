@@ -679,6 +679,7 @@ class Packer:
         act = self._actions[asset_path]
         assert isinstance(act, AssetAction)
         act.usages.append(usage)
+        act.extra_files.update(usage.texture_cache_files)
 
         # NEW: UDIM tileset detection even when not flagged as sequence.
         # - If asset is a placeholder: store all discovered tiles.
@@ -931,11 +932,8 @@ class Packer:
                 for extra_path in sorted(set(action.extra_files)):
                     if extra_path == asset_path:
                         continue
-                    # Place next to the packed asset (same directory, actual filename).
-                    try:
-                        extra_target = base_pp.with_name(extra_path.name)
-                    except Exception:
-                        extra_target = pathlib.PurePath(base_pp.parent, extra_path.name)
+                    # Preserve the blender_tx subdirectory even for relocated textures.
+                    extra_target = base_pp.parent / extra_path.relative_to(asset_path.parent)
                     self._send_to_target(extra_path, extra_target)
 
         if asset_path_is_dir:  # like 'some/directory':

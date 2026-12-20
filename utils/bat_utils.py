@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import tempfile
 import uuid
@@ -107,12 +108,26 @@ def _expand_dependency_file_path(raw_path: Path) -> Tuple[List[Path], Optional[s
     return expanded, None, file_path
 
 
+def _index_texture_caches(directory: Path) -> Dict[str, List[Path]]:
+    """Index portable Cycles <image>.<version>-<hash>.tx files once per directory."""
+    index: Dict[str, List[Path]] = {}
+    if not directory.is_dir() or directory.resolve() != directory.parent.resolve() / directory.name:
+        return index
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            match = re.fullmatch(r"(.+)\.[0-9]+-[0-9A-Fa-f]{32}\.tx", entry.name)
+            if match and entry.is_file(follow_symlinks=False):
+                index.setdefault(match[1], []).append(Path(entry.path))
+    return index
+
+
 def trace_dependencies(
     blend_path: Path,
     logger: Optional[Any] = None,
     *,
     hydrate: bool = False,
     diagnostic_report: Optional[Any] = None,
+    upload_texture_cache: bool = False,
 ) -> Tuple[List[Path], Set[Path], Dict[Path, str], List[Any], Set[Path]]:
     """
     Lightweight dependency trace using BAT's trace.deps().
@@ -142,6 +157,7 @@ def trace_dependencies(
     unreadable: Dict[Path, str] = {}
     raw_usages: List[Any] = []
     optional: Set[Path] = set()
+    cache_dirs: Dict[Path, Dict[str, List[Path]]] = {}
 
     for usage in trace.deps(blend_path):
         is_optional = getattr(usage, "is_optional", False)
@@ -223,6 +239,18 @@ def trace_dependencies(
                     files_error or str(e),
                 )
                 continue
+
+        if upload_texture_cache and usage.block.code == b"IM":
+            for image in expanded_files:
+                folder = image.parent / "blender_tx"
+                if folder not in cache_dirs:
+                    cache_dirs[folder] = _index_texture_caches(folder)
+                # Cycles compares source and cache times at whole-second precision.
+                # Repacking a stale cache can otherwise make it appear current.
+                for cache in cache_dirs[folder].get(image.name, ()):
+                    if image.is_file() and int(image.stat().st_mtime) == int(cache.stat().st_mtime):
+                        usage.texture_cache_files.append(cache)
+            expanded_files.extend(usage.texture_cache_files)
 
         # Check each expanded file. Some BAT usages can still yield a directory
         # here, especially cache-directory fields. Expand those to concrete

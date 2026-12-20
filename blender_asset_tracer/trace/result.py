@@ -98,6 +98,7 @@ class BlockUsage:
         self.path_dir_field = path_dir_field
         self.path_base_field = path_base_field
         self.is_optional = bool(is_optional)
+        self.texture_cache_files: typing.List[pathlib.Path] = []
 
         # cached by __fspath__()
         self._abspath = None  # type: typing.Optional[pathlib.Path]

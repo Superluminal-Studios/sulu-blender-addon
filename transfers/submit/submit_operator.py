@@ -255,6 +255,7 @@ class SUPERLUMINAL_OT_SubmitJob(bpy.types.Operator):
             ),
             # project upload controls
             "use_project_upload": (props.upload_type == "PROJECT"),
+            "upload_texture_cache": props.upload_texture_cache,
             "automatic_project_path": bool(props.automatic_project_path),
             # Preserve an empty custom path instead of resolving it to the working directory.
             "custom_project_path": (
