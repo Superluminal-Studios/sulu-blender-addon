@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import bpy
+from concurrent.futures import ThreadPoolExecutor
 import sys
 import traceback
 import webbrowser
@@ -8,6 +9,7 @@ import time
 import platform
 import threading
 
+from . import production_publish
 from .constants import POCKETBASE_URL
 from .environment import (
     active_environment,
@@ -617,6 +619,52 @@ class SUPERLUMINAL_OT_OpenBrowser(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class SUPERLUMINAL_OT_ProductionPublish(bpy.types.Operator):
+    """Publish the saved scene and selected relative image paths, one per line"""
+
+    bl_idname = "superluminal.production_publish"
+    bl_label = "Publish Production Scene"
+
+    project_id: bpy.props.StringProperty(name="Project ID")
+    directory: bpy.props.StringProperty(name="Production folder")
+    texture_paths: bpy.props.StringProperty(name="Relative texture paths")
+
+    def execute(self, context):
+        try:
+            # Background Blender can report is_dirty even immediately after saving.
+            if not bpy.app.background and bpy.data.is_dirty:
+                raise ValueError("Save your changes before publishing")
+            files = production_publish.selected_files(
+                bpy.data.filepath, bpy.data.images, self.directory, self.texture_paths,
+            )
+            args = (self.project_id, files, Storage.auth_context())
+            if bpy.app.background:
+                production_publish.publish(*args)
+                return {"FINISHED"}
+
+            # Only the main thread touches Blender data and reports the result.
+            pool = ThreadPoolExecutor(max_workers=1)
+            self._publish = pool.submit(production_publish.publish, *args)
+            pool.shutdown(wait=False)
+            wm = context.window_manager
+            self._timer = wm.event_timer_add(0.2, window=context.window)
+            wm.modal_handler_add(self)
+            return {"RUNNING_MODAL"}
+        except (ValueError, RuntimeError, OSError, KeyError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+    def modal(self, context, event):
+        if event.type != "TIMER" or not self._publish.done():
+            return {"PASS_THROUGH"}
+        context.window_manager.event_timer_remove(self._timer)
+        if error := self._publish.exception():
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        self.report({"INFO"}, "Production scene published")
+        return {"FINISHED"}
+
+
 class SUPERLUMINAL_OT_ApplyProductionHandoff(bpy.types.Operator):
     """Verify and apply an account-scoped web handoff reference or manual Job ID"""
 
@@ -783,6 +831,7 @@ classes = (
     SUPERLUMINAL_OT_FetchProjectJobs,
     SUPERLUMINAL_OT_OpenBrowser,
     SUPERLUMINAL_OT_OpenProjectsWebPage,
+    SUPERLUMINAL_OT_ProductionPublish,
     SUPERLUMINAL_OT_ApplyProductionHandoff,
     SUPERLUMINAL_OT_OpenHandoffFrame,
 )

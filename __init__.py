@@ -77,7 +77,11 @@ if _purge_cached_submodules():
 import bpy
 
 from .storage import Storage
-Storage.load()
+from .production_publish import LOCAL_API
+
+# Local file-door runs must never read or persist the artist's session.
+if not LOCAL_API:
+    Storage.load()
 
 from . import constants
 from . import icons
@@ -102,7 +106,8 @@ if "_atexit_registered" not in globals():
 def register():
     global _atexit_registered
     if not _atexit_registered:
-        atexit.register(Storage.save)
+        if not LOCAL_API:
+            atexit.register(Storage.save)
         atexit.register(Storage.close_retired_sessions)
         _atexit_registered = True
     icons.register()
